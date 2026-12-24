@@ -2,7 +2,7 @@
 
     gmailscan-auth --status                      # what is authorized, and does it still work?
     gmailscan-auth --account you@gmail.com --manual --client-secret-file ~/client.json
-    gmailscan-auth --push                        # copy local tokens into AWS
+    gmailscan-auth --push --secret-name <name>   # copy local tokens into AWS
 
 ``--status`` refreshes each token to find out whether the grant still works.
 It grants nothing.
@@ -201,7 +201,7 @@ def _authorize(account: str, args: argparse.Namespace) -> int:
     # The push is the step that gets forgotten after a re-consent.
     print(
         "If a Lambda or scheduled container uses this grant, push it too:\n"
-        f"  gmailscan-auth --push --account {account}"
+        f"  gmailscan-auth --push --account {account} --secret-name <its secret>"
     )
     return 0
 
@@ -246,12 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--push", action="store_true", help="Copy local tokens into AWS Secrets Manager"
     )
-    parser.add_argument("--secret-name", default="gmail-tokens", help="Secrets Manager secret")
+    parser.add_argument(
+        "--secret-name",
+        help="Secrets Manager secret to write (required with --push)",
+    )
     parser.add_argument("--region", help="AWS region for --push")
     parser.add_argument("--json", action="store_true", help="Machine-readable --status output")
     args = parser.parse_args(argv)
 
     if args.push:
+        if not args.secret_name:
+            parser.error("--push needs --secret-name: name the secret the deployment reads")
         return _push(args)
     if args.status or not args.account:
         return _status_json() if args.json else _status()

@@ -155,7 +155,7 @@ and then needs per-call retries. Nothing here is waiting on fetch latency.
 ```bash
 gmailscan-auth --status                 # what is authorized, and does it still work?
 gmailscan-auth --account you@gmail.com --manual --client-secret-file ~/client.json
-gmailscan-auth --push                   # copy local tokens into AWS Secrets Manager
+gmailscan-auth --push --secret-name <name>   # copy local tokens into AWS Secrets Manager
 ```
 
 `--status` is the first thing to run when a sweep finds nothing:
@@ -192,14 +192,17 @@ Push the grant once from the machine that consented, then hydrate it at
 startup into a writable directory:
 
 ```bash
-gmailscan-auth --push
+gmailscan-auth --push --secret-name myapp/gmail-tokens
 ```
+
+`--push` has no default secret name: name the one your deployment reads, and
+pass the same name to `hydrate_tokens(secret_name=...)`.
 
 ```python
 import os, tempfile
 os.environ["GMAILSCAN_TOKEN_DIR"] = tempfile.mkdtemp()
 from gmailscan.secrets import hydrate_tokens
-hydrate_tokens()
+hydrate_tokens(secret_name="myapp/gmail-tokens")
 ```
 
 `hydrate_tokens` raises on an empty or metadata-only secret instead of letting

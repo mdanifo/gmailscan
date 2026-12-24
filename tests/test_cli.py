@@ -80,7 +80,7 @@ def test_consent_writes_the_token_and_records_when_it_was_granted(monkeypatch, t
     assert flow.calls == [("local", {"port": 8765, "prompt": "consent", "access_type": "offline"})]
     out = capsys.readouterr().out
     assert "Authorized new@gmail.com" in out
-    assert "gmailscan-auth --push --account new@gmail.com" in out  # the step that gets skipped
+    assert "gmailscan-auth --push --account new@gmail.com --secret-name" in out  # the step that gets skipped
 
 
 def test_manual_consent_takes_the_pasted_redirect_back_into_the_same_flow(
@@ -216,8 +216,19 @@ def test_push_without_an_account_pushes_every_local_token(monkeypatch):
             seen.setdefault("accounts", accounts) or ["a@gmail.com", "b@gmail.com"]
         ),
     )
-    assert cli.main(["--push"]) == 0
+    assert cli.main(["--push", "--secret-name", "s"]) == 0
     assert seen["accounts"] is None
+
+
+def test_push_without_a_secret_name_refuses_before_touching_aws(monkeypatch, capsys):
+    """A default name once left a stray copy of every token in AWS."""
+    monkeypatch.setattr(
+        "gmailscan.secrets.push_tokens", lambda *a, **k: pytest.fail("pushed anyway")
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--push", "--account", "a@gmail.com"])
+    assert exc.value.code == 2
+    assert "--push needs --secret-name" in capsys.readouterr().err
 
 
 def test_push_reports_what_the_store_refused(monkeypatch, capsys):
@@ -225,7 +236,7 @@ def test_push_reports_what_the_store_refused(monkeypatch, capsys):
         raise GmailAuthRequired("No local Gmail tokens to push.")
 
     monkeypatch.setattr("gmailscan.secrets.push_tokens", refused)
-    assert cli.main(["--push"]) == 1
+    assert cli.main(["--push", "--secret-name", "s"]) == 1
     assert "No local Gmail tokens to push" in capsys.readouterr().err
 
 
@@ -233,7 +244,7 @@ def test_push_without_boto3_says_which_extra(monkeypatch, capsys):
     """The error a real missing boto3 produces, surfaced through the CLI."""
     monkeypatch.setitem(sys.modules, "boto3", None)
     (cli.token_path("a@gmail.com")).write_text(json.dumps({"refresh_token": "r", "client_id": "c"}))
-    assert cli.main(["--push", "--account", "a@gmail.com"]) == 1
+    assert cli.main(["--push", "--account", "a@gmail.com", "--secret-name", "s"]) == 1
     assert 'pip install "gmailscan[secrets]"' in capsys.readouterr().err
 
 
@@ -249,7 +260,7 @@ def test_main_routes_push_before_status_and_status_before_consent(monkeypatch):
         cli, "_authorize", lambda account, args: calls.append(("auth", account)) or 0
     )
 
-    cli.main(["--push", "--account", "a@gmail.com"])
+    cli.main(["--push", "--account", "a@gmail.com", "--secret-name", "s"])
     cli.main(["--status", "--account", "a@gmail.com"])
     cli.main([])
     cli.main(["--json"])
