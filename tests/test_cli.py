@@ -80,7 +80,8 @@ def test_consent_writes_the_token_and_records_when_it_was_granted(monkeypatch, t
     assert flow.calls == [("local", {"port": 8765, "prompt": "consent", "access_type": "offline"})]
     out = capsys.readouterr().out
     assert "Authorized new@gmail.com" in out
-    assert "gmailscan-auth --push --account new@gmail.com --secret-name" in out  # the step that gets skipped
+    # The push is the step that gets skipped.
+    assert "gmailscan-auth --push --account new@gmail.com --secret-name" in out
 
 
 def test_manual_consent_takes_the_pasted_redirect_back_into_the_same_flow(
