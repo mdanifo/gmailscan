@@ -2,7 +2,24 @@
 
 One entry per release: what it fixes, what it adds, what it breaks.
 
-Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.6.0`.
+Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.6.1`.
+
+## v0.6.1 (2026-12-24)
+
+**Take this if you run `gmailscan-auth --push`. Library callers need nothing
+from it.**
+
+Fixes
+
+- `gmailscan-auth --push` no longer falls back to a secret named plain
+  `gmail-tokens`. A push that left off `--secret-name` wrote a full copy of
+  every token to a secret no deployment read.
+
+Breaks
+
+- `gmailscan-auth --push` without `--secret-name` now exits with a usage
+  error (status 2) before contacting AWS. Add `--secret-name` to any script
+  that pushes. `hydrate_tokens()`, `push_tokens()` and `read_meta()` keep their default.
 
 ## v0.6.0 (2026-11-20)
 
