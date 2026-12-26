@@ -141,7 +141,9 @@ Keeping a sweep cheap:
 - `headers_only=True` saves bandwidth. A metadata get costs the same 20 units
   as a full one.
 - `limit` is per mailbox and a hard stop. `search(limit=200)` is about 4,000
-  units.
+  units. A `search()` or `list_ids()` that stops at its limit with more mail
+  matching logs a warning (the limit and the window, not the query) and sets
+  `client.truncated`, so a rescan can tell it did not reach the end.
 - Every project here reads through the same OAuth client, so they share each
   mailbox's 6,000 units. Two jobs on one mailbox in the same minute both wait
   longer.
