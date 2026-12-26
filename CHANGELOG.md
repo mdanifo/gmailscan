@@ -2,7 +2,54 @@
 
 One entry per release: what it fixes, what it adds, what it breaks.
 
-Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.6.1`.
+Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.7.0`.
+
+## v0.7.0 (2026-12-26)
+
+**Take this if you read mail with accented or non-Latin text, run long
+rescans, or keep tokens in AWS.**
+
+Fixes
+
+- Body parts are decoded in the charset their Content-Type declares. Labels
+  mail commonly gets wrong are read as their superset (ascii as UTF-8,
+  Latin-1 as Windows-1252, GB2312 as GB18030); with no usable declaration,
+  UTF-8 is tried, then Windows-1252. Text that used to fill with U+FFFD now
+  decodes.
+- A text/plain or text/html part Gmail sends by reference (`attachmentId`,
+  no `data`) is downloaded by `get_message()`, `search()` and
+  `get_thread()`, through the backoff. A client error for that one part is
+  logged and the body left `None`; 401, 403, and rate limits or outages that
+  outlast the backoff still raise.
+- A part with a filename is an attachment, never the body. Body MIME types
+  match case-insensitively.
+- Token files are created 0600 before anything is written, and an existing
+  one is narrowed first; a new token directory is created 0700.
+- `hydrate_tokens()` skips secret keys that are not a safe address, so a
+  key like `../x` cannot write outside the token directory.
+- `gmailscan-auth` refuses to save a grant with scopes beyond read-only mail
+  and sign-in identity, and rejects an `--account` that is not an address.
+
+Adds
+
+- A `search()` or `list_ids()` that stops at its `limit` while more mail
+  matches logs a warning (the limit and the window, never the query or the
+  mailbox) and sets `GmailClient.truncated`.
+- `gmailscan.auth.write_owner_only()`, `make_token_dir()` and
+  `normalize_account()`.
+- `tests/test_contracts.py`: the behaviour jobpipe, virtual-closet and
+  amazon-ledger rely on, each test naming the consumer.
+
+Breaks
+
+- `clients()`, `search_all()` and `push_tokens()` raise `GmailAuthRequired`
+  when `GMAILSCAN_TOKEN` is set and more than one mailbox is in play, since
+  every mailbox would read the one file. One mailbox works as before.
+- `text_first` and `html_first` treat a whitespace-only part as absent.
+  `text` and `html` themselves are unchanged in kind: `None` when a part is
+  absent, exactly what was sent otherwise.
+- A message whose only text part is a file attachment now has `text` of
+  `None`.
 
 ## v0.6.1 (2026-12-24)
 
