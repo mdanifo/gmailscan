@@ -265,18 +265,41 @@ class GmailClient:
         Only the parts :func:`decode_message` would keep are fetched (the
         first text/plain and text/html that are not file attachments), so a
         message with neither costs nothing extra.
+
+        A part Gmail refuses for reasons of its own (404, 400 and other
+        client errors besides 401, 403 and 429) is logged and left out, so
+        that body stays ``None`` as it did before these were fetched: one
+        bad message must not fail a sweep that lists it on every run. An
+        auth failure (401, 403) or a rate limit that outlasted the backoff
+        is raised, since every later read would fail the same way.
         """
+        from googleapiclient.errors import HttpError
+
         message_id = str(payload.get("id", ""))
         for part in _body_parts(payload.get("payload") or {}, by_reference=True).values():
             body = part.get("body") or {}
             if body.get("data") or not body.get("attachmentId") or not message_id:
                 continue
-            response = _with_backoff(
-                self.service.users()
-                .messages()
-                .attachments()
-                .get(userId="me", messageId=message_id, id=body["attachmentId"])
-            )
+            try:
+                response = _with_backoff(
+                    self.service.users()
+                    .messages()
+                    .attachments()
+                    .get(userId="me", messageId=message_id, id=body["attachmentId"])
+                )
+            except HttpError as exc:
+                status = getattr(exc.resp, "status", None)
+                if not isinstance(status, int) or not 400 <= status < 500:
+                    raise
+                if status in (401, 403, 429):
+                    raise
+                log.warning(
+                    "could not download a %s body of message %s (HTTP %s); leaving it out",
+                    part.get("mimeType"),
+                    message_id,
+                    status,
+                )
+                continue
             part["body"] = {**body, "data": response.get("data", "")}
 
     def get_thread(self, thread_id: str, *, include_drafts: bool = False) -> list[EmailMessage]:
