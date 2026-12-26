@@ -12,10 +12,12 @@ deduplication is the caller's.
 from __future__ import annotations
 
 import base64
+import codecs
 import logging
 from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -66,13 +68,25 @@ class EmailMessage:
 
     @property
     def text_first(self) -> str:
-        """Plain text if present, else HTML, else empty."""
-        return self.text or self.html or ""
+        """Plain text if present, else HTML, else empty.
+
+        A plain-text part holding only whitespace counts as absent: some
+        senders put a lone newline there and the real message in the HTML.
+        """
+        return _substantive(self.text) or _substantive(self.html) or ""
 
     @property
     def html_first(self) -> str:
-        """HTML if present, else plain text, else empty."""
-        return self.html or self.text or ""
+        """HTML if present, else plain text, else empty.
+
+        A whitespace-only part counts as absent, as for :attr:`text_first`.
+        """
+        return _substantive(self.html) or _substantive(self.text) or ""
+
+
+def _substantive(body: str | None) -> str | None:
+    """``body`` unless it is ``None`` or whitespace only."""
+    return body if body and body.strip() else None
 
 
 @dataclass(frozen=True)
@@ -239,7 +253,31 @@ class GmailClient:
         else:
             request = messages.get(userId="me", id=message_id, format="full")
         payload: dict[str, Any] = _with_backoff(request)
+        if not headers_only:
+            self._fetch_external_bodies(payload)
         return payload
+
+    def _fetch_external_bodies(self, payload: dict[str, Any]) -> None:
+        """Download body parts Gmail sent by reference, in place.
+
+        For a large part, ``format=full`` can carry ``body.attachmentId`` and
+        no ``body.data``; the content needs a ``messages.attachments.get``.
+        Only the parts :func:`decode_message` would keep are fetched (the
+        first text/plain and text/html that are not file attachments), so a
+        message with neither costs nothing extra.
+        """
+        message_id = str(payload.get("id", ""))
+        for part in _body_parts(payload.get("payload") or {}, by_reference=True).values():
+            body = part.get("body") or {}
+            if body.get("data") or not body.get("attachmentId") or not message_id:
+                continue
+            response = _with_backoff(
+                self.service.users()
+                .messages()
+                .attachments()
+                .get(userId="me", messageId=message_id, id=body["attachmentId"])
+            )
+            part["body"] = {**body, "data": response.get("data", "")}
 
     def get_thread(self, thread_id: str, *, include_drafts: bool = False) -> list[EmailMessage]:
         """Every message in a thread, oldest first as Gmail returns them.
@@ -254,11 +292,14 @@ class GmailClient:
         payload = _with_backoff(
             self.service.users().threads().get(userId="me", id=thread_id, format="full")
         )
-        return [
-            decode_message(message, account=self.account)
+        kept = [
+            message
             for message in payload.get("messages") or []
             if include_drafts or "DRAFT" not in (message.get("labelIds") or ())
         ]
+        for message in kept:
+            self._fetch_external_bodies(message)
+        return [decode_message(message, account=self.account) for message in kept]
 
     def raw(self, message_id: str) -> bytes:
         """The full RFC 822 message, for dumping a fixture or debugging a parse."""
@@ -381,8 +422,7 @@ def decode_message(payload: dict[str, Any], *, account: str = "") -> EmailMessag
     headers = {
         str(h.get("name", "")).lower(): str(h.get("value", "")) for h in part.get("headers") or []
     }
-    bodies: dict[str, str] = {}
-    _collect_bodies(part, bodies)
+    bodies = {mime: _decode_part(body_part) for mime, body_part in _body_parts(part).items()}
     return EmailMessage(
         id=str(payload.get("id", "")),
         threadId=str(payload.get("threadId", "")),
@@ -414,14 +454,85 @@ def _received(internal_date: Any) -> datetime | None:
         return None
 
 
-def _collect_bodies(part: dict[str, Any], bodies: dict[str, str]) -> None:
-    """Walk the MIME tree depth-first, keeping the first body seen per type."""
-    mime = str(part.get("mimeType", ""))
-    data = (part.get("body") or {}).get("data")
-    if data and mime in ("text/plain", "text/html") and mime not in bodies:
-        bodies[mime] = _b64decode(str(data)).decode("utf-8", errors="replace")
-    for child in part.get("parts") or []:
-        _collect_bodies(child, bodies)
+def _body_parts(part: dict[str, Any], *, by_reference: bool = False) -> dict[str, dict[str, Any]]:
+    """The first text/plain and the first text/html part, depth-first.
+
+    A part counts if it carries content and is not a file attachment (it has
+    no filename). With ``by_reference``, a part whose content Gmail sent as
+    an ``attachmentId`` counts too: that is how the client finds what to
+    download. Depth-first, first-wins keeps a forwarder's own text ahead of
+    the message/rfc822 it forwards.
+    """
+    found: dict[str, dict[str, Any]] = {}
+
+    def walk(node: dict[str, Any]) -> None:
+        mime = str(node.get("mimeType", "")).lower()
+        body = node.get("body") or {}
+        if (
+            mime in _BODY_TYPES
+            and mime not in found
+            and not node.get("filename")
+            and (body.get("data") or (by_reference and body.get("attachmentId")))
+        ):
+            found[mime] = node
+        for child in node.get("parts") or []:
+            walk(child)
+
+    walk(part)
+    return found
+
+
+_BODY_TYPES = ("text/plain", "text/html")
+
+# Charsets mail is commonly labelled with when the bytes are really a superset,
+# keyed by Python's canonical codec name. Browsers make the same substitutions.
+_CHARSET_SUPERSETS = {
+    "ascii": "utf-8",
+    "iso8859-1": "cp1252",
+    "gb2312": "gb18030",
+}
+
+
+def _decode_part(part: dict[str, Any]) -> str:
+    """A body part's text, in the charset its Content-Type declares.
+
+    Gmail undoes the transfer encoding but leaves the bytes in the sender's
+    charset. With no usable declaration, UTF-8 is tried first and Windows-1252
+    (what undeclared Western mail almost always is) second, rather than
+    filling the text with replacement characters.
+    """
+    raw = _b64decode(str((part.get("body") or {}).get("data") or ""))
+    charset = _declared_charset(part)
+    if charset:
+        return raw.decode(charset, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _declared_charset(part: dict[str, Any]) -> str | None:
+    """The codec for the part's declared charset, or None if absent or unknown."""
+    content_type = next(
+        (
+            str(h.get("value", ""))
+            for h in part.get("headers") or []
+            if str(h.get("name", "")).lower() == "content-type"
+        ),
+        "",
+    )
+    if not content_type:
+        return None
+    header = Message()
+    header["content-type"] = content_type
+    declared = header.get_content_charset()
+    if not declared:
+        return None
+    try:
+        canonical = codecs.lookup(declared).name
+    except LookupError:
+        return None
+    return _CHARSET_SUPERSETS.get(canonical, canonical)
 
 
 def _b64decode(data: str) -> bytes:
