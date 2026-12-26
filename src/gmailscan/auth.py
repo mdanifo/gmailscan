@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -63,6 +64,63 @@ def token_path(account: str) -> Path:
     if explicit:
         return Path(explicit).expanduser()
     return token_dir() / f"{TOKEN_PREFIX}{account.strip().lower()}{TOKEN_SUFFIX}"
+
+
+# One "@", no path separators or whitespace, no leading dot, and (checked
+# separately) no "..". Looser than RFC 5322 on purpose: this guards a file name, it
+# does not validate mail.
+_ACCOUNT = re.compile(r"[^\s/\\@.][^\s/\\@]*@[^\s/\\@]+")
+
+
+def normalize_account(account: str) -> str:
+    """``account`` stripped and lower-cased, or ``ValueError`` if it could
+    escape the token directory as part of a file name.
+
+    For names from outside the machine's own config: a key in the secret, or
+    the address typed at ``gmailscan-auth --account``.
+    """
+    normalized = account.strip().lower()
+    if not _ACCOUNT.fullmatch(normalized) or ".." in normalized:
+        raise ValueError(f"not a mailbox address: {account!r}")
+    return normalized
+
+
+def write_owner_only(path: Path, text: str) -> None:
+    """Write a credential so that no one else can read it at any point.
+
+    ``write_text`` then ``chmod`` leaves a new file at the umask's mode
+    (usually world-readable) until the chmod, and an existing file at its
+    old mode while the new token goes in. Here the file is created 0600 and
+    an existing one is narrowed before anything is written.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(text)
+
+
+def make_token_dir(directory: Path) -> None:
+    """Create the token directory owner-only if it does not exist yet.
+
+    An existing directory keeps its mode: it may be a mount the caller set up.
+    The file names inside are the authorized addresses.
+    """
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def refuse_one_token_for_many(accounts: list[str]) -> None:
+    """Raise if ``GMAILSCAN_TOKEN`` would serve more than one mailbox.
+
+    That variable names a single file and :func:`token_path` returns it for
+    every account. With two mailboxes in play, both would read the one grant
+    and each message would be tagged with a mailbox it did not come from.
+    """
+    if len(accounts) > 1 and os.environ.get("GMAILSCAN_TOKEN", "").strip():
+        raise GmailAuthRequired(
+            f"GMAILSCAN_TOKEN names one token file, but {len(accounts)} mailboxes are in "
+            f"play ({', '.join(accounts)}). Unset it and use GMAILSCAN_TOKEN_DIR, or pin "
+            "one mailbox with GMAILSCAN_ACCOUNTS or accounts=[...]."
+        )
 
 
 def authorized_accounts() -> list[str]:
@@ -164,8 +222,7 @@ def persist_token(path: Path, json_text: str) -> None:
     failed write-back is logged and the run goes on.
     """
     try:
-        path.write_text(json_text, encoding="utf-8")
-        path.chmod(0o600)
+        write_owner_only(path, json_text)
     except OSError as exc:
         log.warning(
             "could not persist refreshed Gmail token at %s (%s); using it in memory",
