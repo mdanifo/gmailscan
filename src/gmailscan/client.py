@@ -87,6 +87,13 @@ class MessageRef:
     threadId: str  # noqa: N815 - Gmail's own field name, as on EmailMessage
 
 
+@dataclass
+class _Walk:
+    """What :meth:`GmailClient._refs` knows about ids it has not yielded."""
+
+    more: bool = False
+
+
 class GmailClient:
     """Thin wrapper over the Gmail API v1 ``users.messages`` surface, one account."""
 
@@ -98,6 +105,10 @@ class GmailClient:
         service: Any = None,
     ) -> None:
         self.account = account.strip().lower()
+        #: Whether the last :meth:`search` or :meth:`list_ids` on this client
+        #: stopped at its ``limit`` while more messages matched. Set when the
+        #: call finishes; a search abandoned part-way leaves it ``False``.
+        self.truncated = False
         self._credentials = credentials
         # Built lazily; tests inject a fake, and construction touches nothing.
         self._service = service
@@ -150,12 +161,20 @@ class GmailClient:
         message. List, drop the ids already processed, then
         :meth:`get_message` the rest. The ``threadId`` on each ref also says
         which threads had mail in the window.
+
+        ``limit`` is a hard stop. Stopping at it with more ids matching logs
+        a warning and sets :attr:`truncated`.
         """
+        self.truncated = False
+        walk = _Walk()
         refs: list[MessageRef] = []
-        for ref in self._refs(_windowed(query, after, before), lambda: min(500, limit - len(refs))):
+        for ref in self._refs(
+            _windowed(query, after, before), lambda: min(500, limit - len(refs)), walk
+        ):
             refs.append(ref)
             if len(refs) >= limit:
                 break
+        self._note_limit("list_ids", walk.more, limit, after, before)
         return refs
 
     def get_message(self, message_id: str, *, headers_only: bool = False) -> EmailMessage:
@@ -177,7 +196,9 @@ class GmailClient:
         ``after`` and ``before`` become Gmail's own date operators, so the
         window is applied server-side; both are exclusive, in the mailbox's
         time zone. ``limit`` is a hard stop per call, since a first sweep would
-        otherwise walk years of history.
+        otherwise walk years of history. Stopping at it with more messages
+        matching logs a warning and sets :attr:`truncated`; the warning
+        carries the limit and the window, never the query or the mailbox.
 
         ``skip_ids`` holds ids already processed: they are listed but not read,
         and do not count toward ``limit``. Any container works, including one
@@ -187,9 +208,11 @@ class GmailClient:
         and leaves ``text`` and ``html`` as ``None``. It saves bandwidth, not
         quota: Gmail charges a metadata get the same 20 units as a full one.
         """
+        self.truncated = False
         query = _windowed(query, after, before)
         fetched = 0
         skipped = 0
+        walk = _Walk()
 
         # Without skip_ids, list only as many ids as will be read. With it, how
         # many of a page are new is unknown, so take full pages; a list call
@@ -197,8 +220,12 @@ class GmailClient:
         def page_size() -> int:
             return 500 if skip_ids is not None else min(500, limit - fetched)
 
-        for ref in self._refs(query, page_size):
+        for ref in self._refs(query, page_size, walk):
             if fetched >= limit:
+                # Another id came back past the limit. With skip_ids it may
+                # be one already processed; listing on to find out could
+                # walk years of them, so this counts as more matching.
+                walk.more = True
                 break
             if skip_ids is not None and ref.id in skip_ids:
                 skipped += 1
@@ -207,24 +234,53 @@ class GmailClient:
             yield decode_message(self._read(ref.id, headers_only), account=self.account)
         if skip_ids is not None:
             log.debug("search %r: read %d, skipped %d already seen", query, fetched, skipped)
+        self._note_limit("search", walk.more, limit, after, before)
 
-    def _refs(self, query: str, page_size: Callable[[], int]) -> Iterator[MessageRef]:
+    def _note_limit(
+        self, call: str, more: bool, limit: int, after: date | None, before: date | None
+    ) -> None:
+        """Record and log a call that stopped at its limit with more matching.
+
+        The log names the limit and the window only: a query can carry a
+        person's name or address, and the mailbox is the caller's to log.
+        """
+        self.truncated = more
+        if more:
+            log.warning(
+                "gmailscan %s stopped at its limit of %d with more messages matching "
+                "(after=%s, before=%s); pass a larger limit or a narrower window",
+                call,
+                limit,
+                after,
+                before,
+            )
+
+    def _refs(
+        self, query: str, page_size: Callable[[], int], walk: _Walk | None = None
+    ) -> Iterator[MessageRef]:
         """Walk messages.list one page per call, through the backoff.
 
         ``page_size`` is asked before each call; the walk stops when it returns
-        zero or Gmail has no next page.
+        zero or Gmail has no next page. ``walk.more`` says, at each yield and
+        at the end, whether anything matches beyond what has been yielded.
         """
+        walk = walk or _Walk()
         messages = self.service.users().messages()
         page_token: str | None = None
         while (size := page_size()) > 0:
             response = _with_backoff(
                 messages.list(userId="me", q=query, pageToken=page_token, maxResults=size)
             )
-            for stub in response.get("messages", []):
-                yield MessageRef(id=str(stub["id"]), threadId=str(stub.get("threadId", "")))
+            stubs = response.get("messages", [])
             page_token = response.get("nextPageToken")
+            for index, stub in enumerate(stubs):
+                walk.more = bool(page_token) or index < len(stubs) - 1
+                yield MessageRef(id=str(stub["id"]), threadId=str(stub.get("threadId", "")))
             if not page_token:
+                walk.more = False
                 return
+        # page_size() reached zero with a next page still on offer.
+        walk.more = page_token is not None
 
     def _read(self, message_id: str, headers_only: bool) -> dict[str, Any]:
         """One messages.get, through the backoff, in the format asked for."""
