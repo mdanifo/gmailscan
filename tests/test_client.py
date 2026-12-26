@@ -929,3 +929,83 @@ def test_search_all_passes_skip_ids_to_every_mailbox(monkeypatch, tmp_path):
     monkeypatch.setattr(GmailClient, "search", search)
     list(search_all("x", skip_ids={"m1"}))
     assert seen == {"a@gmail.com": {"m1"}}
+
+
+# ------------------------------------------------- stopping at the limit
+
+
+def test_a_search_that_stops_at_its_limit_says_so(caplog):
+    """virtual-closet's rescans ran into the default 200 with nothing in the
+    log to say the rest of the window went unread."""
+    client, _ = _paged_client(5)
+    got = list(client.search("from:shop@example.com", limit=3, after=date(2026, 9, 1)))
+    assert len(got) == 3  # still a hard stop
+    assert client.truncated is True
+    [record] = [r for r in caplog.records if "stopped at its limit" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert "limit of 3" in record.getMessage() and "after=2026-09-01" in record.getMessage()
+    # Never the query or the mailbox.
+    assert "shop@example.com" not in caplog.text and "a@gmail.com" not in record.getMessage()
+
+
+@pytest.mark.parametrize("limit", [5, 6, 500])
+def test_a_search_that_reads_everything_is_not_truncated(caplog, limit):
+    client, _ = _paged_client(5)
+    assert len(list(client.search("x", limit=limit))) == 5
+    assert client.truncated is False
+    assert "stopped at its limit" not in caplog.text
+
+
+def test_truncation_is_seen_across_pages():
+    client, _ = _paged_client(1200)
+    assert len(list(client.search("x", limit=1000, headers_only=True))) == 1000
+    assert client.truncated is True
+
+
+def test_a_search_with_skip_ids_that_stops_at_its_limit_says_so():
+    client, _ = _paged_client(10)
+    got = list(client.search("x", limit=3, skip_ids={"m000"}))
+    assert [m.id for m in got] == ["m001", "m002", "m003"]
+    assert client.truncated is True
+
+
+def test_a_search_with_skip_ids_that_reads_everything_is_not_truncated():
+    client, _ = _paged_client(5)
+    assert len(list(client.search("x", limit=4, skip_ids={"m000"}))) == 4
+    assert client.truncated is False
+
+
+def test_list_ids_that_stops_at_its_limit_says_so(caplog):
+    client, _ = _paged_client(1200)
+    assert len(client.list_ids("x", limit=3)) == 3
+    assert client.truncated is True
+    assert "list_ids stopped at its limit of 3" in caplog.text
+
+
+def test_list_ids_at_exactly_the_match_count_is_not_truncated(caplog):
+    client, _ = _paged_client(1200)
+    assert len(client.list_ids("x", limit=1200)) == 1200
+    assert client.truncated is False
+    assert "stopped at its limit" not in caplog.text
+
+
+def test_each_call_resets_truncated():
+    client, _ = _paged_client(5)
+    list(client.search("x", limit=2))
+    assert client.truncated is True
+    list(client.search("x", limit=10))
+    assert client.truncated is False
+
+
+def test_a_search_abandoned_part_way_leaves_truncated_false(caplog):
+    client, _ = _paged_client(5)
+    next(iter(client.search("x", limit=3)))
+    assert client.truncated is False
+    assert "stopped at its limit" not in caplog.text
+
+
+def test_a_limit_of_zero_reads_nothing_and_cannot_tell():
+    client, messages = _paged_client(5)
+    assert list(client.search("x", limit=0)) == []
+    assert messages.list_calls == []
+    assert client.truncated is False
