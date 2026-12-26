@@ -27,6 +27,7 @@ from .auth import (
     authorized_accounts,
     health,
     load_credentials,
+    refuse_one_token_for_many,
 )
 
 log = logging.getLogger(__name__)
@@ -319,13 +320,15 @@ def _with_backoff(request: Any, *, attempts: int = 9) -> Any:
 def clients(accounts: list[str] | None = None) -> list[GmailClient]:
     """One client per mailbox: every authorized one, or those asked for.
 
-    Raises :class:`GmailAuthRequired` when nothing is authorized or when a
-    requested account has no token.
+    Raises :class:`GmailAuthRequired` when nothing is authorized, when a
+    requested account has no token, or when ``GMAILSCAN_TOKEN`` (one file)
+    would be read for more than one mailbox.
     """
     available = authorized_accounts()
     if accounts is None:
         if not available:
             raise GmailAuthRequired(f"No Gmail account is authorized here. {SETUP_HINT}")
+        refuse_one_token_for_many(available)
         return [GmailClient(a) for a in available]
 
     wanted = [a.strip().lower() for a in accounts if a.strip()]
@@ -335,6 +338,7 @@ def clients(accounts: list[str] | None = None) -> list[GmailClient]:
             f"No Gmail token for: {', '.join(missing)}. "
             f"Authorized here: {', '.join(available) or 'none'}. {SETUP_HINT}"
         )
+    refuse_one_token_for_many(wanted)
     return [GmailClient(a) for a in wanted]
 
 

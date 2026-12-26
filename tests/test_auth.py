@@ -235,7 +235,7 @@ def test_persist_token_survives_a_read_only_store(monkeypatch, tmp_path, caplog)
     def boom(*_a, **_k):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr("pathlib.Path.write_text", boom)
+    monkeypatch.setattr(auth.os, "open", boom)
     auth.persist_token(path, "{}")  # must not raise
     assert "could not persist" in caplog.text.lower()
 

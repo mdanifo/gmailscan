@@ -32,12 +32,25 @@ from .auth import (
     GmailAuthRequired,
     authorized_accounts,
     health_detail,
+    make_token_dir,
+    normalize_account,
     persist_token,
     token_dir,
     token_path,
 )
 
 GRANTED_SUFFIX = ".granted"
+
+# Scopes Google may add to a grant that give no access to mail.
+_HARMLESS_SCOPES = frozenset(
+    {
+        "openid",
+        "email",
+        "profile",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+    }
+)
 
 
 def _granted_marker(path: Path) -> Path:
@@ -186,6 +199,20 @@ def _authorize(account: str, args: argparse.Namespace) -> int:
         else flow.run_local_server(port=args.port, prompt="consent", access_type="offline")
     )
 
+    extra = _extra_scopes(creds)
+    if extra:
+        # OAUTHLIB_RELAX_TOKEN_SCOPE lets oauthlib accept a broader grant than
+        # was asked for. Saving it would leave a token that can do more than
+        # read, under a library that promises read-only.
+        print(
+            "\nGoogle granted more than read-only access, so the token was not saved:\n"
+            f"  {', '.join(sorted(extra))}\n"
+            "Remove this app's access at https://myaccount.google.com/permissions,\n"
+            "then re-run with --force.",
+            file=sys.stderr,
+        )
+        return 1
+
     if not getattr(creds, "refresh_token", None):
         print(
             "\nGoogle returned no refresh token, so this grant dies in an hour.\n"
@@ -194,7 +221,7 @@ def _authorize(account: str, args: argparse.Namespace) -> int:
         )
         return 1
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_token_dir(path.parent)
     persist_token(path, creds.to_json())
     _record_grant(path)
     print(f"\nAuthorized {account}; token written to {path}")
@@ -204,6 +231,14 @@ def _authorize(account: str, args: argparse.Namespace) -> int:
         f"  gmailscan-auth --push --account {account} --secret-name <its secret>"
     )
     return 0
+
+
+def _extra_scopes(creds: Any) -> set[str]:
+    """Scopes on a fresh grant beyond read-only mail and sign-in identity."""
+    granted = getattr(creds, "granted_scopes", None) or getattr(creds, "scopes", None) or []
+    if isinstance(granted, str):
+        granted = granted.split()
+    return set(granted) - set(SCOPES) - _HARMLESS_SCOPES
 
 
 def _push(args: argparse.Namespace) -> int:
@@ -260,7 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         return _push(args)
     if args.status or not args.account:
         return _status_json() if args.json else _status()
-    return _authorize(args.account.strip().lower(), args)
+    try:
+        account = normalize_account(args.account)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return _authorize(account, args)
 
 
 if __name__ == "__main__":  # pragma: no cover
