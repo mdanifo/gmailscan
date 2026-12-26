@@ -8,6 +8,7 @@ undone, bytes left in the sender's charset, base64url without padding.
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 
@@ -331,3 +332,77 @@ def test_a_content_type_without_a_charset_is_treated_as_undeclared():
     raw = "Señor".encode("cp1252")
     part = _part("text/plain", raw, headers=[{"name": "Content-Type", "value": "text/plain"}])
     assert decode_message(_message(part)).text == "Señor"
+
+
+# ------------------------------------------- a referenced body that fails
+
+
+def _http_error(status: int, message: str = "error"):
+    from googleapiclient.errors import HttpError
+
+    class _Resp(dict):
+        reason = "error"
+
+    resp = _Resp()
+    resp.status = status
+    return HttpError(resp, json.dumps({"error": {"message": message}}).encode())
+
+
+class _FailingAttachments(_Attachments):
+    def __init__(self, service, error):
+        super().__init__(service)
+        self._error = error
+
+    def get(self, **_kw):
+        error = self._error
+
+        class _Req:
+            def execute(self):
+                raise error
+
+        return _Req()
+
+
+def _failing_service(error, message=None, thread=None):
+    service = _Service(message=message or _big_newsletter(), thread=thread)
+    service.attachments = lambda: _FailingAttachments(service, error)
+    return service
+
+
+@pytest.mark.parametrize("status", [400, 404, 410])
+def test_a_body_gmail_refuses_is_left_out_and_the_search_goes_on(status, caplog):
+    """jobpipe lists a whole sweep window. One message whose body Gmail will
+    not hand over must not fail the sweep on every run; its body stays None,
+    as it was before referenced bodies were fetched."""
+    service = _failing_service(_http_error(status))
+    [msg] = GmailClient("me@example.com", service=service).search("x")
+    assert msg.html is None
+    assert msg.text == " "  # the inline part is untouched
+    assert f"HTTP {status}" in caplog.text and "m1" in caplog.text
+
+
+def test_get_thread_leaves_out_a_refused_body_too():
+    thread = {"id": "t1", "messages": [_big_newsletter("m1", labels=["INBOX"])]}
+    service = _failing_service(_http_error(404), thread=thread)
+    [msg] = GmailClient("me@example.com", service=service).get_thread("t1")
+    assert msg.html is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_an_auth_failure_on_a_body_still_raises(status):
+    """Every later read would fail the same way; the caller must hear it."""
+    from googleapiclient.errors import HttpError
+
+    service = _failing_service(_http_error(status, "insufficientPermissions"))
+    with pytest.raises(HttpError):
+        list(GmailClient("me@example.com", service=service).search("x"))
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_rate_limit_or_outage_that_outlasts_the_backoff_still_raises(monkeypatch, status):
+    from googleapiclient.errors import HttpError
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    service = _failing_service(_http_error(status, "rateLimitExceeded"))
+    with pytest.raises(HttpError):
+        list(GmailClient("me@example.com", service=service).search("x"))
