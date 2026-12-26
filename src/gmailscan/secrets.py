@@ -17,11 +17,23 @@ a token-expiry reminder reads.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
-from .auth import TOKEN_PREFIX, TOKEN_SUFFIX, GmailAuthRequired, token_dir
+from .auth import (
+    TOKEN_PREFIX,
+    TOKEN_SUFFIX,
+    GmailAuthRequired,
+    make_token_dir,
+    normalize_account,
+    refuse_one_token_for_many,
+    token_dir,
+    write_owner_only,
+)
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULT_SECRET_NAME",
@@ -77,20 +89,25 @@ def hydrate_tokens(
         raise GmailAuthRequired(f"'{secret_name}' is empty; nothing to hydrate.")
 
     directory = token_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    make_token_dir(directory)
 
     written: list[str] = []
-    for account, payload in tokens.items():
-        if account.startswith("_") or not isinstance(payload, dict):
+    for key, payload in tokens.items():
+        if key.startswith("_") or not isinstance(payload, dict):
             continue
-        path = directory / f"{TOKEN_PREFIX}{account.strip().lower()}{TOKEN_SUFFIX}"
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        path.chmod(0o600)
-        written.append(account.strip().lower())
+        # The key becomes a file name. One like "../x" must not write
+        # outside the token directory, whoever edited the secret.
+        try:
+            account = normalize_account(key)
+        except ValueError:
+            log.warning("skipping secret key %r: not a mailbox address", key[:80])
+            continue
+        write_owner_only(directory / f"{TOKEN_PREFIX}{account}{TOKEN_SUFFIX}", json.dumps(payload))
+        written.append(account)
 
     if not written:
         raise GmailAuthRequired(
-            f"'{secret_name}' has no account tokens, only metadata keys. "
+            f"'{secret_name}' has no account tokens, only metadata or unusable keys. "
             "Re-run gmailscan-auth --push."
         )
     return sorted(written)
@@ -113,6 +130,9 @@ def push_tokens(
     wanted = [a.strip().lower() for a in (accounts or authorized_accounts()) if a.strip()]
     if not wanted:
         raise GmailAuthRequired("No local Gmail tokens to push.")
+    # GMAILSCAN_TOKEN names one file: pushed under several accounts it would
+    # store one mailbox's grant as every other's.
+    refuse_one_token_for_many(wanted)
 
     try:
         existing = _read_secret(secret_name, region)
