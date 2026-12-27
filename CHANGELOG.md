@@ -2,7 +2,17 @@
 
 One entry per release: what it fixes, what it adds, what it breaks.
 
-Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.7.0`.
+Pin a tag: `gmailscan @ git+https://github.com/mdanifo/gmailscan@v0.7.1`.
+
+## v0.7.1 (2026-12-26)
+
+**Take this instead of v0.7.0.** v0.7.0 garbled mail that Gmail had re-encoded
+as UTF-8 under its original windows-1252 label ("–" read as "â€“").
+
+Fixes
+- Body parts are decoded as strict UTF-8 first, then by their declared
+  charset, then as Windows-1252. Charsets that are not ASCII supersets
+  (ISO-2022-JP, UTF-7, HZ, UTF-16/32) still go by their declaration.
 
 ## v0.7.0 (2026-12-26)
 
