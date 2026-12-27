@@ -2,7 +2,8 @@
 
 Every message here is made up. The shapes follow what Gmail's
 ``users.messages.get(format=full)`` returns: transfer encoding already
-undone, bytes left in the sender's charset, base64url without padding.
+undone, base64url without padding, and the bytes either left in the sender's
+charset or re-encoded as UTF-8 under the original label.
 """
 
 from __future__ import annotations
@@ -53,6 +54,28 @@ def test_a_declared_windows_1252_body_decodes_cleanly():
     raw = "Café order – £5 “thanks”".encode("cp1252")
     msg = decode_message(_message(_part("text/plain", raw, charset="windows-1252")))
     assert msg.text == "Café order – £5 “thanks”"
+
+
+def test_a_body_gmail_re_encoded_as_utf_8_keeps_its_windows_1252_label():
+    """Gmail often converts a body to UTF-8 but leaves the original
+    Content-Type, so the label must not win over bytes that are valid UTF-8."""
+    raw = "Order shipped – it’s on its way".encode()
+    for label in ("windows-1252", "iso-8859-1"):
+        msg = decode_message(_message(_part("text/plain", raw, charset=label)))
+        assert msg.text == "Order shipped – it’s on its way"
+
+
+def test_a_declared_charset_still_decodes_what_is_not_utf_8():
+    raw = "Façade €5 résumé".encode("iso-8859-15")
+    msg = decode_message(_message(_part("text/plain", raw, charset="iso-8859-15")))
+    assert msg.text == "Façade €5 résumé"
+
+
+def test_iso_2022_jp_goes_by_its_declaration_though_its_bytes_pass_as_utf_8():
+    raw = "ご注文".encode("iso2022_jp")
+    raw.decode("utf-8")  # 7-bit escapes: valid UTF-8, wrong text
+    msg = decode_message(_message(_part("text/plain", raw, charset="ISO-2022-JP")))
+    assert msg.text == "ご注文"
 
 
 def test_latin_1_is_read_as_windows_1252_like_a_browser_would():
