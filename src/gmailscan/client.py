@@ -576,22 +576,31 @@ _CHARSET_SUPERSETS = {
 }
 
 
-def _decode_part(part: dict[str, Any]) -> str:
-    """A body part's text, in the charset its Content-Type declares.
+# Charsets whose bytes are not a superset of ASCII. Text in them (ISO-2022-JP
+# above all) can be valid UTF-8 byte for byte and still mean something else,
+# so a declaration of one of these is trusted ahead of UTF-8.
+_NOT_ASCII_SUPERSETS = ("iso2022", "utf-7", "hz", "utf-16", "utf-32")
 
-    Gmail undoes the transfer encoding but leaves the bytes in the sender's
-    charset. With no usable declaration, UTF-8 is tried first and Windows-1252
-    (what undeclared Western mail almost always is) second, rather than
-    filling the text with replacement characters.
+
+def _decode_part(part: dict[str, Any]) -> str:
+    """A body part's text.
+
+    Gmail often re-encodes a body as UTF-8 while keeping the sender's
+    Content-Type, so a part labelled windows-1252 may well hold UTF-8 bytes.
+    Strict UTF-8 is therefore tried first, then the declared charset, then
+    Windows-1252 (what undeclared Western mail almost always is). Charsets
+    that are not ASCII supersets, such as ISO-2022-JP, go by their
+    declaration, since their bytes can pass as UTF-8.
     """
     raw = _b64decode(str((part.get("body") or {}).get("data") or ""))
     charset = _declared_charset(part)
-    if charset:
+    if charset and charset.startswith(_NOT_ASCII_SUPERSETS):
         return raw.decode(charset, errors="replace")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode("cp1252", errors="replace")
+        pass
+    return raw.decode(charset or "cp1252", errors="replace")
 
 
 def _declared_charset(part: dict[str, Any]) -> str | None:
